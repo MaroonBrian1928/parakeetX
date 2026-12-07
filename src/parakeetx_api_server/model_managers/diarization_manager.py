@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import inspect
 import logging
+import math
 import os
 import subprocess
 import sys
@@ -43,6 +45,12 @@ class DiarizationModelManager:
             is_loaded=self._is_loaded,
             unload=self.unload_model,
         )
+
+    @property
+    def embedding_model(self) -> str:
+        if self._settings.backend == "speakrs":
+            return "speakrs/avencera-speakrs-models@a785ebd:wespeaker-resnet34-LM:chunk-cluster-mean"
+        return f"{self._settings.model_name}:speaker-embeddings"
 
     def status(self) -> dict[str, Any]:
         return {
@@ -144,43 +152,60 @@ class DiarizationModelManager:
     def diarize(
         self,
         audio_path: Path,
-    ) -> list[dict[str, Any]]:
+        *,
+        return_embeddings: bool = False,
+    ) -> Any:
         if self._worker_client is not None:
             with self._idle_evictor.use():
-                result = self._worker_client.diarize(audio_path)
+                result = (
+                    self._worker_client.diarize(audio_path, return_embeddings=True)
+                    if return_embeddings
+                    else self._worker_client.diarize(audio_path)
+                )
                 self._worker_loaded = True
                 return result
 
         if self._settings.backend == "speakrs":
-            return self._run_speakrs(audio_path)
+            return self._run_speakrs(audio_path, return_embeddings=return_embeddings)
 
         waveform, sample_rate = sf.read(str(audio_path), dtype="float32", always_2d=True)
         return self._diarize_waveform(
             waveform,
             int(sample_rate),
+            return_embeddings=return_embeddings,
         )
 
     def diarize_regions(
         self,
         audio_path: Path,
         regions: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
+        *,
+        return_embeddings: bool = False,
+    ) -> Any:
         if self._worker_client is not None:
             with self._idle_evictor.use():
-                result = self._worker_client.diarize_regions(audio_path, regions)
+                result = (
+                    self._worker_client.diarize_regions(
+                        audio_path, regions, return_embeddings=True
+                    )
+                    if return_embeddings
+                    else self._worker_client.diarize_regions(audio_path, regions)
+                )
                 self._worker_loaded = True
                 return result
 
-        return self._diarize_regions_local(audio_path, regions)
+        return self._diarize_regions_local(audio_path, regions, return_embeddings=return_embeddings)
 
     def _diarize_regions_local(
         self,
         audio_path: Path,
         regions: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
+        *,
+        return_embeddings: bool = False,
+    ) -> Any:
         speech_intervals = _speech_intervals_from_vad_regions(regions)
         if not speech_intervals:
-            return []
+            return ([], {}) if return_embeddings else []
 
         info = sf.info(str(audio_path))
         sample_rate = int(info.samplerate)
@@ -190,7 +215,11 @@ class DiarizationModelManager:
             total_frames=total_frames,
             sample_rate=sample_rate,
         ):
-            return self.diarize(audio_path)
+            return (
+                self.diarize(audio_path, return_embeddings=True)
+                if return_embeddings
+                else self.diarize(audio_path)
+            )
 
         compact_chunks: list[np.ndarray] = []
         mapping: list[dict[str, float]] = []
@@ -225,24 +254,34 @@ class DiarizationModelManager:
             compact_cursor += duration_seconds
 
         if not compact_chunks:
-            return []
+            return ([], {}) if return_embeddings else []
 
         compact_segments = self._diarize_waveform(
             np.concatenate(compact_chunks, axis=0),
             sample_rate,
+            return_embeddings=return_embeddings,
         )
+        if return_embeddings:
+            segments, embeddings = compact_segments
+            remapped = _map_compact_diarization_to_original(segments, mapping)
+            labels = {segment["speaker"] for segment in remapped}
+            return remapped, {
+                label: vector for label, vector in embeddings.items() if label in labels
+            }
         return _map_compact_diarization_to_original(compact_segments, mapping)
 
     def _diarize_waveform(
         self,
         waveform: np.ndarray,
         sample_rate: int,
-    ) -> list[dict[str, Any]]:
+        *,
+        return_embeddings: bool = False,
+    ) -> Any:
         if self._settings.backend == "speakrs":
             with tempfile.TemporaryDirectory(prefix="parakeetx-speakrs-") as tmpdir:
                 wav_path = Path(tmpdir) / "audio.wav"
                 sf.write(str(wav_path), waveform, sample_rate, format="WAV", subtype="PCM_16")
-                return self._run_speakrs(wav_path)
+                return self._run_speakrs(wav_path, return_embeddings=return_embeddings)
 
         with self._idle_evictor.use():
             pipeline = self._pipeline
@@ -252,7 +291,17 @@ class DiarizationModelManager:
             if pipeline is None:
                 raise RuntimeError("Diarization model failed to load")
 
-            annotation = self._run_pipeline(pipeline, waveform, sample_rate)
+            output = self._run_pipeline(
+                pipeline,
+                waveform,
+                sample_rate,
+                return_embeddings=return_embeddings,
+            )
+            annotation, centroids = (
+                output if return_embeddings and isinstance(output, tuple) else (output, None)
+            )
+            if return_embeddings and hasattr(annotation, "speaker_embeddings"):
+                centroids = annotation.speaker_embeddings
             # pyannote 4 wraps the Annotation in a DiarizeOutput.
             if not hasattr(annotation, "itertracks"):
                 annotation = getattr(annotation, "speaker_diarization", annotation)
@@ -261,10 +310,20 @@ class DiarizationModelManager:
                     f"Unsupported diarization output type: {type(annotation).__name__}"
                 )
 
-            return [
+            segments = [
                 {"start": float(segment.start), "end": float(segment.end), "speaker": str(speaker)}
                 for segment, _, speaker in annotation.itertracks(yield_label=True)
             ]
+            if not return_embeddings:
+                return segments
+            labels = annotation.labels()
+            present_labels = {segment["speaker"] for segment in segments}
+            embeddings = {
+                label: vector
+                for label, vector in _finite_centroids(labels, centroids).items()
+                if label in present_labels
+            }
+            return segments, embeddings
 
     def _speakrs_binary(self) -> Path:
         return Path(self._settings.speakrs_home) / "bin" / "speakrs-diarize"
@@ -272,7 +331,9 @@ class DiarizationModelManager:
     def _run_speakrs(
         self,
         audio_path: Path,
-    ) -> list[dict[str, Any]]:
+        *,
+        return_embeddings: bool = False,
+    ) -> Any:
         home = Path(self._settings.speakrs_home)
         ort_lib = home / "ort" / "lib"
         mode = "cuda" if self._settings.device.startswith("cuda") else "cpu"
@@ -284,6 +345,8 @@ class DiarizationModelManager:
             ),
         }
         command = [str(self._speakrs_binary()), mode, str(home / "models"), str(audio_path)]
+        if return_embeddings:
+            command.append("--embeddings")
 
         started = time.perf_counter()
         try:
@@ -307,7 +370,11 @@ class DiarizationModelManager:
             file=sys.stderr,
             flush=True,
         )
-        return _parse_rttm(completed.stdout)
+        segments = _parse_rttm(completed.stdout)
+        if not return_embeddings:
+            return segments
+        labels = {segment["speaker"] for segment in segments}
+        return segments, _parse_speakrs_embeddings(completed.stdout, labels)
 
     def _is_loaded(self) -> bool:
         if self._worker_client is not None:
@@ -334,6 +401,8 @@ class DiarizationModelManager:
         pipeline: Any,
         waveform: np.ndarray,
         sample_rate: int,
+        *,
+        return_embeddings: bool = False,
     ) -> Any:
         import torch
 
@@ -345,7 +414,10 @@ class DiarizationModelManager:
             "sample_rate": int(sample_rate),
         }
         timer = _PipelineStageTimer()
-        result = pipeline(audio_input, hook=timer)
+        kwargs: dict[str, Any] = {"hook": timer}
+        if return_embeddings and _pipeline_accepts_return_embeddings(pipeline):
+            kwargs["return_embeddings"] = True
+        result = pipeline(audio_input, **kwargs)
         timer.log()
         return result
 
@@ -522,3 +594,53 @@ def _map_compact_diarization_to_original(
             )
 
     return remapped
+
+
+def _pipeline_accepts_return_embeddings(pipeline: Any) -> bool:
+    target = getattr(pipeline, "apply", pipeline)
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return True
+    if "return_embeddings" in params:
+        return True
+    if not hasattr(pipeline, "apply") and any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    ):
+        return True
+    return False
+
+
+def _parse_speakrs_embeddings(
+    output: str,
+    valid_labels: set[str],
+) -> dict[str, list[float]]:
+    embeddings: dict[str, list[float]] = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) <= 2 or fields[0] != "EMBEDDING" or fields[1] not in valid_labels:
+            continue
+        try:
+            values = [float(value) for value in fields[2:]]
+        except ValueError:
+            continue
+        if (
+            values
+            and all(math.isfinite(value) for value in values)
+            and any(value != 0.0 for value in values)
+        ):
+            embeddings[fields[1]] = values
+    return embeddings
+
+
+def _finite_centroids(labels: list[str], centroids: Any) -> dict[str, list[float]]:
+    if centroids is None:
+        return {}
+    result: dict[str, list[float]] = {}
+    for label, vector in zip(labels, centroids):
+        if hasattr(vector, "detach"):
+            vector = vector.detach().cpu().numpy()
+        values = np.asarray(vector, dtype=float).reshape(-1)
+        if values.size and np.isfinite(values).all() and np.any(values != 0.0):
+            result[str(label)] = values.tolist()
+    return result
