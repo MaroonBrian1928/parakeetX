@@ -100,7 +100,6 @@ async def create_transcription(
     service: TranscriptionService = Depends(get_transcription_service),
 ):
     route_started = time.perf_counter()
-    _ = speaker_embeddings
     _ = highlight_words
 
     resolved_model = getattr(service, "configured_model_name", None) or "nvidia/parakeet-tdt-0.6b-v2"
@@ -237,6 +236,7 @@ async def create_transcription(
             diarize=diarize,
             vad_options=vad_options,
             forced_alignment=settings.forced_alignment.enabled or forced_alignment,
+            **({"speaker_embeddings": True} if diarize and speaker_embeddings else {}),
         )
         _emit_route_timing("route_service", stage_started, route_started=route_started)
     except ValueError as exc:

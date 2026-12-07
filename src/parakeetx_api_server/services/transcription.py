@@ -29,6 +29,7 @@ class _TranscriptionRequestKey:
     diarize: bool
     vad_options: VadOptions
     forced_alignment: bool
+    speaker_embeddings: bool
 
 
 class TranscriptionService:
@@ -124,6 +125,7 @@ class TranscriptionService:
                         diarize=key.diarize,
                         vad_options=key.vad_options,
                         forced_alignment=key.forced_alignment,
+                        speaker_embeddings=key.speaker_embeddings,
                         request_started=request_started,
                     )
                 )
@@ -158,6 +160,7 @@ class TranscriptionService:
         diarize: bool,
         vad_options: VadOptions,
         forced_alignment: bool,
+        speaker_embeddings: bool = False,
     ) -> dict[str, Any]:
         request_started = time.perf_counter()
         suffix = Path(upload.filename or "upload.wav").suffix or ".wav"
@@ -191,6 +194,7 @@ class TranscriptionService:
                     diarize=diarize,
                     vad_options=vad_options,
                     forced_alignment=forced_alignment,
+                    speaker_embeddings=diarize and speaker_embeddings,
                 )
                 return await self._attach_or_start_inflight(
                     key=key,
@@ -211,6 +215,7 @@ class TranscriptionService:
         diarize: bool,
         vad_options: VadOptions,
         forced_alignment: bool,
+        speaker_embeddings: bool,
         request_started: float,
     ) -> dict[str, Any]:
         wait_started = time.perf_counter()
@@ -317,6 +322,7 @@ class TranscriptionService:
                 )
 
             diarization_segments: list[dict[str, Any]] = []
+            embedding_vectors: dict[str, list[float]] = {}
             if diarize:
                 if self._unload_asr_before_diarization:
                     stage_started = time.perf_counter()
@@ -333,12 +339,16 @@ class TranscriptionService:
                         self._diarization_manager.diarize_regions,
                         normalized_path,
                         vad_segments,
+                        **({"return_embeddings": True} if speaker_embeddings else {}),
                     )
                 else:
                     diarization_segments = await asyncio.to_thread(
                         self._diarization_manager.diarize,
                         normalized_path,
+                        **({"return_embeddings": True} if speaker_embeddings else {}),
                     )
+                if speaker_embeddings:
+                    diarization_segments, embedding_vectors = diarization_segments
                 _emit_stage_timing(
                     "diarization",
                     stage_started,
@@ -367,7 +377,7 @@ class TranscriptionService:
             )
 
             _emit_stage_timing("total", request_started, request_started=request_started)
-            return {
+            result = {
                 "text": asr_payload.get("text", ""),
                 "language": asr_payload.get("language", "en"),
                 "model": asr_payload.get("model"),
@@ -376,6 +386,11 @@ class TranscriptionService:
                 "diarization": diarization_segments,
                 "vad": vad_segments,
             }
+            if speaker_embeddings:
+                labels = {str(item["speaker"]) for item in diarization_segments}
+                result["speaker_embeddings"] = {label: vector for label, vector in embedding_vectors.items() if label in labels}
+                result["speaker_embedding_model"] = self._diarization_manager.embedding_model
+            return result
 
 
 def _emit_stage_timing(
