@@ -9,7 +9,7 @@ Standalone FastAPI transcription service inspired by WhisperX API conventions, b
 - WhisperX-compatible word timestamp fields for downstream tools (`word_segments` and `segments[].words`).
 - Optional Silero VAD (`vad_filter=true`) that transcribes speech-only chunks with WhisperX-style VAD knobs.
 - Optional forced alignment (`forced_alignment=true` or `FORCED_ALIGNMENT__ENABLED=true`): `FORCED_ALIGNMENT__METHOD=parakeet` keeps Parakeet word timings, while `FORCED_ALIGNMENT__METHOD=qwen` refines word timings with `Qwen/Qwen3-ForcedAligner-0.6B`.
-- Optional diarization via `pyannote/speaker-diarization-community-1` (`diarize=true`).
+- Optional diarization via `pyannote/speaker-diarization-community-1` (`diarize=true`), with opt-in per-speaker voice embeddings (`speaker_embeddings=true`).
 - Speaker labels assigned to words/segments by maximum timestamp overlap.
 - `GET /health` readiness check.
 - Explicit unsupported-feature behavior:
@@ -63,7 +63,7 @@ Supported multipart fields:
 - `timestamp_granularities[]`
 - `stream`
 - `diarize`
-- `speaker_embeddings`
+- `speaker_embeddings` (boolean; requires `diarize=true` for embedding output)
 - `highlight_words`
 - `prompt`
 - `temperature`
@@ -101,6 +101,9 @@ When `response_format=verbose_json` or `diarized_json`, response includes:
 - raw `diarization` segments
 - raw merged `vad` speech chunks
 - `model`
+- `speaker_embeddings` and `speaker_embedding_model` when requested
+
+With `diarize=true` and `speaker_embeddings=true`, JSON responses include a top-level `speaker_embeddings` object mapping each available `SPEAKER_XX` label to a finite float vector, plus `speaker_embedding_model`. Labels match `segments[].speaker`, `words[].speaker`, and raw diarization. A speaker with no valid centroid is omitted. The embedding model identifier includes the backend and aggregation path; compare vectors only within the same identifier. The default response shape is unchanged when the flag is off. Text and subtitle formats do not include embeddings.
 
 Word timestamp entries use WhisperX-style `score` when confidence is available:
 

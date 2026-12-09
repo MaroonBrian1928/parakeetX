@@ -5,6 +5,7 @@ import io
 import shutil
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 from fastapi import UploadFile
@@ -208,3 +209,72 @@ def test_collapsed_forced_alignment_keeps_native_word_timings(monkeypatch):
     )
 
     assert result["words"] == [{"word": "hello", "start": 0.0, "end": 0.4}]
+
+def test_embedding_flag_is_separate_from_plain_inflight_and_aligns_labels(monkeypatch):
+    monkeypatch.setattr(transcription_module, "normalize_audio_to_wav", lambda src, dst: shutil.copyfile(src, dst))
+    service, _, diarization = _make_service()
+    diarization.embedding_model = "speakrs/model"
+    original = diarization.diarize
+
+    def diarize_with_embeddings(path, *, return_embeddings=False):
+        segments = original(path)
+        return (segments, {"SPEAKER_00": [0.1, 0.2]}) if return_embeddings else segments
+
+    diarization.diarize = diarize_with_embeddings
+    plain, enhanced = asyncio.run(_gather_transcriptions(
+        _transcribe(service, b"same", diarize=True),
+        service.transcribe_upload(
+            upload=_upload(b"same"), language=None, diarize=True,
+            vad_options=_vad_options(), forced_alignment=False, speaker_embeddings=True,
+        ),
+    ))
+    assert "speaker_embeddings" not in plain
+    assert enhanced["speaker_embeddings"] == {"SPEAKER_00": [0.1, 0.2]}
+    assert enhanced["speaker_embedding_model"] == "speakrs/model"
+    assert set(enhanced["speaker_embeddings"]) == {enhanced["segments"][0]["speaker"]}
+
+
+def test_vad_path_requests_embeddings_and_diarize_false_omits_them(monkeypatch):
+    monkeypatch.setattr(
+        transcription_module, "normalize_audio_to_wav", lambda src, dst: shutil.copyfile(src, dst)
+    )
+    service, _, diarization = _make_service()
+    diarization.embedding_model = "pyannote/test:speaker-embeddings"
+    calls = []
+
+    def diarize_regions(path, regions, *, return_embeddings=False):
+        calls.append(return_embeddings)
+        segs = [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_01"}]
+        return (segs, {"SPEAKER_01": [0.3, 0.4], "SPEAKER_99": [0.9, 0.9]}) if return_embeddings else segs
+
+    diarization.diarize_regions = diarize_regions
+    service._vad_manager.detect = lambda path, options: [
+        {"start": 0.0, "end": 1.0, "segments": [(0.0, 1.0)]}
+    ]
+    vad_on = replace(_vad_options(), enabled=True)
+    with_emb = asyncio.run(
+        service.transcribe_upload(
+            upload=_upload(b"vad-audio"),
+            language=None,
+            diarize=True,
+            vad_options=vad_on,
+            forced_alignment=False,
+            speaker_embeddings=True,
+        )
+    )
+    no_diar = asyncio.run(
+        service.transcribe_upload(
+            upload=_upload(b"no-diar-audio"),
+            language=None,
+            diarize=False,
+            vad_options=_vad_options(),
+            forced_alignment=False,
+            speaker_embeddings=True,
+        )
+    )
+    assert calls == [True]
+    assert with_emb["speaker_embeddings"] == {"SPEAKER_01": [0.3, 0.4]}
+    assert with_emb["speaker_embedding_model"] == "pyannote/test:speaker-embeddings"
+    assert with_emb["segments"][0]["speaker"] == "SPEAKER_01"
+    assert "speaker_embeddings" not in no_diar
+    assert "speaker_embedding_model" not in no_diar
