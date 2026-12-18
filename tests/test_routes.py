@@ -221,3 +221,39 @@ def test_route_embedding_flag_is_opt_in(client, wav_bytes):
     assert enhanced_json.json()["speaker_embeddings"] == {"SPEAKER_00": [0.1]}
     assert enhanced_json.json()["speaker_embedding_model"] == "test/model"
     assert enhanced_text.text == "hello world"
+
+
+def test_diarization_route_returns_service_payload(client, wav_bytes):
+    payload = {
+        "duration": 1.0,
+        "diarization": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"}],
+        "speaker_embeddings": {"SPEAKER_00": [0.1]},
+        "speaker_embedding_model": "test/model",
+    }
+
+    class DiarizeOnlyService:
+        async def diarize_upload(self, *, upload):
+            _ = upload
+            return payload
+
+    app.dependency_overrides[get_transcription_service] = lambda: DiarizeOnlyService()
+    response = client.post(
+        "/v1/audio/diarization",
+        files={"file": ("sample.wav", wav_bytes, "audio/wav")},
+    )
+    assert response.status_code == 200
+    assert response.json() == payload
+
+
+def test_diarization_route_reports_runtime_errors_as_422(client, wav_bytes):
+    class FailingService:
+        async def diarize_upload(self, *, upload):
+            raise RuntimeError("CUDA out of memory.")
+
+    app.dependency_overrides[get_transcription_service] = lambda: FailingService()
+    response = client.post(
+        "/v1/audio/diarization",
+        files={"file": ("sample.wav", wav_bytes, "audio/wav")},
+    )
+    assert response.status_code == 422
+    assert "out of memory" in response.json()["detail"]

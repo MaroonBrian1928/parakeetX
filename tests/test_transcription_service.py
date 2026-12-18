@@ -278,3 +278,41 @@ def test_vad_path_requests_embeddings_and_diarize_false_omits_them(monkeypatch):
     assert with_emb["segments"][0]["speaker"] == "SPEAKER_01"
     assert "speaker_embeddings" not in no_diar
     assert "speaker_embedding_model" not in no_diar
+
+
+def test_diarize_upload_returns_turns_and_embeddings_without_asr(monkeypatch, tmp_path):
+    import io
+
+    import numpy as np
+    import soundfile as sf
+
+    monkeypatch.setattr(
+        transcription_module, "normalize_audio_to_wav", lambda src, dst: shutil.copyfile(src, dst)
+    )
+    service, parakeet, diarization = _make_service()
+    diarization.embedding_model = "speakrs/model"
+
+    def no_asr(*args, **kwargs):
+        raise AssertionError("diarization-only requests must not run ASR")
+
+    parakeet.transcribe = no_asr
+
+    def diarize(path, *, return_embeddings=False):
+        assert return_embeddings is True
+        return (
+            [{"start": 0.0, "end": 1.5, "speaker": "SPEAKER_00"}],
+            {"SPEAKER_00": [0.1, 0.2], "SPEAKER_09": [0.3, 0.4]},
+        )
+
+    diarization.diarize = diarize
+    buffer = io.BytesIO()
+    sf.write(buffer, np.zeros(32000, dtype=np.float32), 16000, format="WAV", subtype="PCM_16")
+
+    result = asyncio.run(service.diarize_upload(upload=_upload(buffer.getvalue())))
+
+    assert result == {
+        "duration": 2.0,
+        "diarization": [{"start": 0.0, "end": 1.5, "speaker": "SPEAKER_00"}],
+        "speaker_embeddings": {"SPEAKER_00": [0.1, 0.2]},
+        "speaker_embedding_model": "speakrs/model",
+    }

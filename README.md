@@ -105,6 +105,21 @@ When `response_format=verbose_json` or `diarized_json`, response includes:
 
 With `diarize=true` and `speaker_embeddings=true`, JSON responses include a top-level `speaker_embeddings` object mapping each available `SPEAKER_XX` label to a finite float vector, plus `speaker_embedding_model`. Labels match `segments[].speaker`, `words[].speaker`, and raw diarization. A speaker with no valid centroid is omitted. The embedding model identifier includes the backend and aggregation path; compare vectors only within the same identifier. The default response shape is unchanged when the flag is off. Text and subtitle formats do not include embeddings.
 
+### Diarization only
+
+`POST /v1/audio/diarization` takes a multipart `file` and returns speaker turns and per-speaker voice embeddings without running speech recognition:
+
+```json
+{
+  "duration": 600.0,
+  "diarization": [{"start": 0.0, "end": 4.2, "speaker": "SPEAKER_00"}],
+  "speaker_embeddings": {"SPEAKER_00": [0.01, -0.03]},
+  "speaker_embedding_model": "speakrs/avencera-speakrs-models@a785ebd:wespeaker-resnet34-LM:chunk-cluster-mean"
+}
+```
+
+The whole file is diarized in one pass, so speaker labels are consistent across it. It is meant for clients that already have a transcript, such as voiceprint backfills, and shares the request concurrency limit with transcription.
+
 Word timestamp entries use WhisperX-style `score` when confidence is available:
 
 ```json

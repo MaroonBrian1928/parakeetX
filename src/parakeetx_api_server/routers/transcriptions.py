@@ -270,6 +270,28 @@ async def create_transcription(
     return response
 
 
+@router.post("/diarization", dependencies=[Depends(require_api_key)])
+async def create_diarization(
+    file: UploadFile = File(...),
+    service: TranscriptionService = Depends(get_transcription_service),
+):
+    """Speaker turns and per-speaker voice embeddings, without transcription."""
+    route_started = time.perf_counter()
+    try:
+        payload = await service.diarize_upload(upload=file)
+    except ValueError as exc:
+        logger.warning("Diarization rejected: %s", exc)
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        logger.exception("Diarization runtime error")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=_friendly_runtime_error_detail(exc),
+        ) from exc
+    _emit_route_timing("route_total", route_started, route_started=route_started)
+    return JSONResponse(payload)
+
+
 def _emit_route_timing(
     stage: str,
     started_at: float,

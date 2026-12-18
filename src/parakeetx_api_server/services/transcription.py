@@ -206,6 +206,77 @@ class TranscriptionService:
         finally:
             release_memory_to_os(clear_cuda=True)
 
+    async def diarize_upload(self, *, upload: UploadFile) -> dict[str, Any]:
+        """Diarize an upload and return per-speaker embeddings, without ASR.
+
+        For clients that already have a transcript and only need speaker
+        turns and voice embeddings, such as voiceprint backfills. Shares the
+        concurrency slot with transcription so the two never contend for GPU
+        memory.
+        """
+        request_started = time.perf_counter()
+        suffix = Path(upload.filename or "upload.wav").suffix or ".wav"
+        try:
+            with tempfile.TemporaryDirectory(prefix="parakeetx-diar-") as tmpdir:
+                tmpdir_path = Path(tmpdir)
+                source_path = tmpdir_path / f"input{suffix}"
+                normalized_path = tmpdir_path / "normalized.wav"
+                stage_started = time.perf_counter()
+                bytes_written = 0
+                with source_path.open("wb") as source_file:
+                    while chunk := await upload.read(self._UPLOAD_CHUNK_BYTES):
+                        source_file.write(chunk)
+                        bytes_written += len(chunk)
+                _emit_stage_timing(
+                    "upload_read_write",
+                    stage_started,
+                    request_started=request_started,
+                    extra=f"bytes={bytes_written}",
+                )
+
+                wait_started = time.perf_counter()
+                async with self._semaphore:
+                    _emit_stage_timing(
+                        "slot_wait",
+                        wait_started,
+                        request_started=request_started,
+                        extra="acquired=true",
+                    )
+                    stage_started = time.perf_counter()
+                    await asyncio.to_thread(
+                        normalize_audio_to_wav, source_path, normalized_path
+                    )
+                    _emit_stage_timing(
+                        "audio_normalize", stage_started, request_started=request_started
+                    )
+
+                    stage_started = time.perf_counter()
+                    segments, embeddings = await asyncio.to_thread(
+                        self._diarization_manager.diarize,
+                        normalized_path,
+                        return_embeddings=True,
+                    )
+                    _emit_stage_timing(
+                        "diarization",
+                        stage_started,
+                        request_started=request_started,
+                        extra=f"segments={len(segments)} {self._memory_note()}",
+                    )
+                    duration = await asyncio.to_thread(_audio_duration_seconds, normalized_path)
+
+                labels = {str(item["speaker"]) for item in segments}
+                _emit_stage_timing("total", request_started, request_started=request_started)
+                return {
+                    "duration": duration,
+                    "diarization": segments,
+                    "speaker_embeddings": {
+                        label: vector for label, vector in embeddings.items() if label in labels
+                    },
+                    "speaker_embedding_model": self._diarization_manager.embedding_model,
+                }
+        finally:
+            release_memory_to_os(clear_cuda=True)
+
     async def _transcribe_source(
         self,
         *,
@@ -408,3 +479,9 @@ def _emit_stage_timing(
         file=sys.stderr,
         flush=True,
     )
+
+
+def _audio_duration_seconds(path: Path) -> float:
+    import soundfile as sf
+
+    return float(sf.info(str(path)).duration)
