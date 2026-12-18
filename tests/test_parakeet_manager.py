@@ -656,3 +656,29 @@ def test_transcribe_does_not_retry_other_errors(
             model=object(), audio_path=audio_path, chunk_seconds=120, duration_seconds=600.0
         )
     assert calls == [120]
+
+
+def test_transcribe_oom_retry_tries_the_minimum_before_giving_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    audio_path = tmp_path / "audio.wav"
+    _write_silent_wav(audio_path, duration_seconds=1.0)
+    manager = _oom_test_manager(min_seconds=30)
+    monkeypatch.setattr(
+        "parakeetx_api_server.model_managers.parakeet_manager.release_memory_to_os",
+        lambda clear_cuda=False: None,
+    )
+    calls: list[int] = []
+
+    def oom_above_minimum(*, model, audio_path, chunk_seconds):
+        calls.append(chunk_seconds)
+        if chunk_seconds > 30:
+            raise _CudaOutOfMemory("CUDA out of memory.")
+        return {"text": "ok", "words": [], "segments": [], "language": "en", "model": "m"}
+
+    monkeypatch.setattr(manager, "_transcribe_chunked", oom_above_minimum)
+    payload = manager._transcribe_with_oom_retry(
+        model=object(), audio_path=audio_path, chunk_seconds=45, duration_seconds=600.0
+    )
+    assert payload["text"] == "ok"
+    assert calls == [45, 30]

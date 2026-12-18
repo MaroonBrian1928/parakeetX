@@ -285,9 +285,10 @@ class ParakeetModelManager:
                 if not _is_cuda_out_of_memory(exc):
                     raise
                 current = chunk_seconds or int(max(1.0, duration_seconds))
-                next_seconds = current // 2
-                if next_seconds < self._settings.cuda_chunk_min_seconds:
+                minimum = self._settings.cuda_chunk_min_seconds
+                if current <= minimum:
                     raise
+                next_seconds = max(minimum, current // 2)
                 logger.warning(
                     "ASR ran out of CUDA memory with %ss chunks; retrying with %ss chunks.",
                     current,

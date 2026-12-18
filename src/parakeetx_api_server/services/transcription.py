@@ -4,6 +4,7 @@ import asyncio
 import copy
 import hashlib
 import resource
+import shutil
 import sys
 import tempfile
 import time
@@ -57,6 +58,7 @@ class TranscriptionService:
         self._empty_cuda_cache_after_stage = empty_cuda_cache_after_stage
         self._inflight_lock = asyncio.Lock()
         self._inflight: dict[_TranscriptionRequestKey, asyncio.Task[dict[str, Any]]] = {}
+        self._background_tasks: set[asyncio.Task[dict[str, Any]]] = set()
 
     def _memory_note(self) -> str:
         """Memory snapshot for stage timing lines; VRAM peak is reset so each note covers one stage.
@@ -216,65 +218,93 @@ class TranscriptionService:
         """
         request_started = time.perf_counter()
         suffix = Path(upload.filename or "upload.wav").suffix or ".wav"
+        tmpdir_path = Path(tempfile.mkdtemp(prefix="parakeetx-diar-"))
         try:
-            with tempfile.TemporaryDirectory(prefix="parakeetx-diar-") as tmpdir:
-                tmpdir_path = Path(tmpdir)
-                source_path = tmpdir_path / f"input{suffix}"
-                normalized_path = tmpdir_path / "normalized.wav"
-                stage_started = time.perf_counter()
-                bytes_written = 0
-                with source_path.open("wb") as source_file:
-                    while chunk := await upload.read(self._UPLOAD_CHUNK_BYTES):
-                        source_file.write(chunk)
-                        bytes_written += len(chunk)
+            source_path = tmpdir_path / f"input{suffix}"
+            stage_started = time.perf_counter()
+            bytes_written = 0
+            with source_path.open("wb") as source_file:
+                while chunk := await upload.read(self._UPLOAD_CHUNK_BYTES):
+                    source_file.write(chunk)
+                    bytes_written += len(chunk)
+            _emit_stage_timing(
+                "upload_read_write",
+                stage_started,
+                request_started=request_started,
+                extra=f"bytes={bytes_written}",
+            )
+        except BaseException:
+            shutil.rmtree(tmpdir_path, ignore_errors=True)
+            raise
+
+        # The diarization thread and speakrs subprocess can't be interrupted, so
+        # the work runs in its own task that keeps the concurrency slot and the
+        # temp files until it really finishes, even if the client disconnects.
+        task = asyncio.create_task(
+            self._diarize_file(
+                tmpdir_path=tmpdir_path,
+                source_path=source_path,
+                request_started=request_started,
+            )
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return await asyncio.shield(task)
+
+    async def _diarize_file(
+        self, *, tmpdir_path: Path, source_path: Path, request_started: float
+    ) -> dict[str, Any]:
+        normalized_path = tmpdir_path / "normalized.wav"
+        try:
+            wait_started = time.perf_counter()
+            async with self._semaphore:
                 _emit_stage_timing(
-                    "upload_read_write",
-                    stage_started,
+                    "slot_wait",
+                    wait_started,
                     request_started=request_started,
-                    extra=f"bytes={bytes_written}",
+                    extra="acquired=true",
+                )
+                stage_started = time.perf_counter()
+                await asyncio.to_thread(normalize_audio_to_wav, source_path, normalized_path)
+                _emit_stage_timing(
+                    "audio_normalize", stage_started, request_started=request_started
                 )
 
-                wait_started = time.perf_counter()
-                async with self._semaphore:
-                    _emit_stage_timing(
-                        "slot_wait",
-                        wait_started,
-                        request_started=request_started,
-                        extra="acquired=true",
-                    )
+                if self._unload_asr_before_diarization:
                     stage_started = time.perf_counter()
-                    await asyncio.to_thread(
-                        normalize_audio_to_wav, source_path, normalized_path
-                    )
+                    await asyncio.to_thread(self._parakeet_manager.unload_model)
                     _emit_stage_timing(
-                        "audio_normalize", stage_started, request_started=request_started
-                    )
-
-                    stage_started = time.perf_counter()
-                    segments, embeddings = await asyncio.to_thread(
-                        self._diarization_manager.diarize,
-                        normalized_path,
-                        return_embeddings=True,
-                    )
-                    _emit_stage_timing(
-                        "diarization",
+                        "asr_unload_before_diarization",
                         stage_started,
                         request_started=request_started,
-                        extra=f"segments={len(segments)} {self._memory_note()}",
                     )
-                    duration = await asyncio.to_thread(_audio_duration_seconds, normalized_path)
 
-                labels = {str(item["speaker"]) for item in segments}
-                _emit_stage_timing("total", request_started, request_started=request_started)
-                return {
-                    "duration": duration,
-                    "diarization": segments,
-                    "speaker_embeddings": {
-                        label: vector for label, vector in embeddings.items() if label in labels
-                    },
-                    "speaker_embedding_model": self._diarization_manager.embedding_model,
-                }
+                stage_started = time.perf_counter()
+                segments, embeddings = await asyncio.to_thread(
+                    self._diarization_manager.diarize,
+                    normalized_path,
+                    return_embeddings=True,
+                )
+                _emit_stage_timing(
+                    "diarization",
+                    stage_started,
+                    request_started=request_started,
+                    extra=f"segments={len(segments)} {self._memory_note()}",
+                )
+                duration = await asyncio.to_thread(_audio_duration_seconds, normalized_path)
+
+            labels = {str(item["speaker"]) for item in segments}
+            _emit_stage_timing("total", request_started, request_started=request_started)
+            return {
+                "duration": duration,
+                "diarization": segments,
+                "speaker_embeddings": {
+                    label: vector for label, vector in embeddings.items() if label in labels
+                },
+                "speaker_embedding_model": self._diarization_manager.embedding_model,
+            }
         finally:
+            shutil.rmtree(tmpdir_path, ignore_errors=True)
             release_memory_to_os(clear_cuda=True)
 
     async def _transcribe_source(

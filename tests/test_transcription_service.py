@@ -6,8 +6,10 @@ import shutil
 import threading
 import time
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from fastapi import UploadFile
 
 from parakeetx_api_server.model_managers.vad_manager import VadOptions
@@ -316,3 +318,68 @@ def test_diarize_upload_returns_turns_and_embeddings_without_asr(monkeypatch, tm
         "speaker_embeddings": {"SPEAKER_00": [0.1, 0.2]},
         "speaker_embedding_model": "speakrs/model",
     }
+
+
+def _wav_bytes(seconds: float = 1.0) -> bytes:
+    import io
+
+    import numpy as np
+    import soundfile as sf
+
+    buffer = io.BytesIO()
+    sf.write(buffer, np.zeros(int(16000 * seconds), dtype=np.float32), 16000, format="WAV", subtype="PCM_16")
+    return buffer.getvalue()
+
+
+def test_diarize_upload_unloads_asr_first_when_configured(monkeypatch):
+    monkeypatch.setattr(
+        transcription_module, "normalize_audio_to_wav", lambda src, dst: shutil.copyfile(src, dst)
+    )
+    service, parakeet, diarization = _make_service()
+    service._unload_asr_before_diarization = True
+    diarization.embedding_model = "m"
+    order: list[str] = []
+    parakeet.unload_model = lambda: order.append("unload") or {"loaded": False}
+
+    def diarize(path, *, return_embeddings=False):
+        order.append("diarize")
+        return [], {}
+
+    diarization.diarize = diarize
+    asyncio.run(service.diarize_upload(upload=_upload(_wav_bytes())))
+    assert order == ["unload", "diarize"]
+
+
+def test_cancelled_diarize_keeps_slot_until_work_finishes(monkeypatch):
+    monkeypatch.setattr(
+        transcription_module, "normalize_audio_to_wav", lambda src, dst: shutil.copyfile(src, dst)
+    )
+    service, _, diarization = _make_service()
+    diarization.embedding_model = "m"
+    started = threading.Event()
+    release = threading.Event()
+    seen_dirs: list[Path] = []
+
+    def diarize(path, *, return_embeddings=False):
+        seen_dirs.append(Path(path).parent)
+        started.set()
+        release.wait(5)
+        return [], {}
+
+    diarization.diarize = diarize
+
+    async def scenario():
+        caller = asyncio.create_task(service.diarize_upload(upload=_upload(_wav_bytes())))
+        await asyncio.to_thread(started.wait, 5)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        # The thread is still running: the slot and the temp files stay taken.
+        assert service._semaphore.locked()
+        assert seen_dirs[0].exists()
+        release.set()
+        await asyncio.gather(*service._background_tasks)
+        assert not service._semaphore.locked()
+        assert not seen_dirs[0].exists()
+
+    asyncio.run(scenario())
