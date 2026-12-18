@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import shutil
 import sys
 import tempfile
@@ -45,6 +46,7 @@ class ParakeetModelManager:
     ) -> None:
         self._settings = settings
         self._model: Any | None = None
+        self._half_precision_active = False
         self._worker_client = worker_client
         self._worker_loaded = False
         self._lock = threading.Lock()
@@ -138,6 +140,7 @@ class ParakeetModelManager:
             if self._settings.cuda_half_precision and hasattr(model, "half"):
                 if meets_capability(self._settings.device, MIN_FP16_CAPABILITY):
                     model.half()
+                    self._half_precision_active = True
                     logger.info("Enabled CUDA half precision for ASR model on %s.", self._settings.device)
                 else:
                     logger.warning(
@@ -206,6 +209,7 @@ class ParakeetModelManager:
 
         with self._lock:
             self._model = None
+            self._half_precision_active = False
         self._idle_evictor.cancel()
         release_memory_to_os(clear_cuda=self._settings.device.startswith("cuda"))
         return self.status()
@@ -241,21 +245,58 @@ class ParakeetModelManager:
                 install_noisy_dependency_log_filters()
                 chunk_plan = self._resolve_chunk_plan(audio_path)
                 self._log_chunk_plan(audio_path, chunk_plan)
-                chunk_seconds = chunk_plan["chunk_seconds"]
+                return self._transcribe_with_oom_retry(
+                    model=model,
+                    audio_path=audio_path,
+                    chunk_seconds=chunk_plan["chunk_seconds"],
+                    duration_seconds=float(chunk_plan.get("duration_seconds") or 0.0),
+                )
+        finally:
+            release_memory_to_os(clear_cuda=self._settings.device.startswith("cuda"))
+
+    def _transcribe_with_oom_retry(
+        self,
+        *,
+        model: Any,
+        audio_path: Path,
+        chunk_seconds: int | None,
+        duration_seconds: float,
+    ) -> dict[str, Any]:
+        """Transcribe, halving the chunk length after a CUDA out-of-memory error.
+
+        Chunk sizing estimates the memory a pass needs; other GPU users and
+        allocator fragmentation can still tip a pass over, so retry smaller
+        rather than fail the request.
+        """
+        while True:
+            try:
                 if chunk_seconds is None:
                     raw = model.transcribe([str(audio_path)], timestamps=True)
                     try:
                         return self._normalize_raw_result(raw)
                     finally:
                         del raw
-
                 return self._transcribe_chunked(
                     model=model,
                     audio_path=audio_path,
                     chunk_seconds=chunk_seconds,
                 )
-        finally:
-            release_memory_to_os(clear_cuda=self._settings.device.startswith("cuda"))
+            except Exception as exc:
+                if not _is_cuda_out_of_memory(exc):
+                    raise
+                current = chunk_seconds or int(max(1.0, duration_seconds))
+                next_seconds = current // 2
+                if next_seconds < self._settings.cuda_chunk_min_seconds:
+                    raise
+                logger.warning(
+                    "ASR ran out of CUDA memory with %ss chunks; retrying with %ss chunks.",
+                    current,
+                    next_seconds,
+                )
+            # Outside the except block, so the failed pass's traceback (and the
+            # tensors its frames reference) is gone before memory is released.
+            release_memory_to_os(clear_cuda=True)
+            chunk_seconds = next_seconds
 
     def transcribe_regions(
         self,
@@ -416,7 +457,9 @@ class ParakeetModelManager:
             return {**base, "chunk_seconds": None, "reason": "memory_probe_failed", "chunk_policy": "unknown"}
         base["free_gib"] = available_gib
 
-        chunk_seconds = _chunk_seconds_for_available_gib(available_gib)
+        chunk_seconds = _chunk_seconds_for_available_gib(
+            available_gib, half_precision=self._half_precision_active
+        )
         chunk_seconds = max(self._settings.cuda_chunk_min_seconds, chunk_seconds)
         chunk_seconds = min(self._settings.cuda_chunk_max_seconds, chunk_seconds)
 
@@ -702,16 +745,28 @@ def _get_field(item: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
-def _chunk_seconds_for_available_gib(available_gib: float) -> int:
-    if available_gib >= 6.0:
-        return 600
-    if available_gib >= 4.5:
-        return 450
-    if available_gib >= 3.0:
-        return 300
-    if available_gib >= 1.5:
-        return 150
-    return 90
+# GPU memory (GiB) one fp32 ASR pass needs on top of the loaded model grows
+# with the square of its length (attention). Measured on parakeet-tdt-0.6b-v2
+# on a 12 GiB Maxwell card: 300 s -> 3.1, 360 s -> 4.3, 400 s -> 5.4,
+# 450 s -> 6.8 GiB. FP16 activations take about half.
+_ASR_GIB_PER_SECOND_SQUARED = 3.54e-5
+# Share of free memory a pass may plan to use, leaving room for the allocator
+# and other processes on the GPU.
+_ASR_MEMORY_HEADROOM = 0.8
+
+
+def _chunk_seconds_for_available_gib(available_gib: float, *, half_precision: bool = False) -> int:
+    """Longest single pass expected to fit in the free GPU memory."""
+    budget = max(0.0, available_gib) * _ASR_MEMORY_HEADROOM
+    if half_precision:
+        budget *= 2.0
+    return max(1, int(math.sqrt(budget / _ASR_GIB_PER_SECOND_SQUARED)))
+
+
+def _is_cuda_out_of_memory(exc: BaseException) -> bool:
+    if type(exc).__name__ == "OutOfMemoryError":
+        return True
+    return "out of memory" in str(exc).lower() and "cuda" in str(exc).lower()
 
 
 def _audio_duration_seconds(audio_path: Path) -> float:
