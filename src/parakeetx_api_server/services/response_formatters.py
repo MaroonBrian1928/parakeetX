@@ -8,15 +8,19 @@ def as_text(payload: dict[str, Any]) -> str:
     return str(payload.get("text", "")).strip()
 
 
-def as_json(payload: dict[str, Any]) -> dict[str, str]:
-    return {"text": str(payload.get("text", ""))}
+def as_json(payload: dict[str, Any]) -> dict[str, Any]:
+    result = {"text": str(payload.get("text", ""))}
+    if "speaker_embeddings" in payload:
+        result["speaker_embeddings"] = payload["speaker_embeddings"]
+        result["speaker_embedding_model"] = payload["speaker_embedding_model"]
+    return result
 
 
 def as_verbose_json(payload: dict[str, Any]) -> dict[str, Any]:
     word_segments = [_as_whisperx_word(word) for word in payload.get("words", [])]
     segments = _segments_with_words(payload.get("segments", []), word_segments)
 
-    return {
+    result = {
         "task": "transcribe",
         "language": payload.get("language", "en"),
         "duration": _duration(segments),
@@ -28,6 +32,10 @@ def as_verbose_json(payload: dict[str, Any]) -> dict[str, Any]:
         "vad": payload.get("vad", []),
         "model": payload.get("model"),
     }
+    if "speaker_embeddings" in payload:
+        result["speaker_embeddings"] = payload["speaker_embeddings"]
+        result["speaker_embedding_model"] = payload["speaker_embedding_model"]
+    return result
 
 
 def as_srt(payload: dict[str, Any]) -> str:

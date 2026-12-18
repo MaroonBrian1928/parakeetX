@@ -82,11 +82,14 @@ class ModelWorkerClient:
     def diarize(
         self,
         audio_path: Path,
-    ) -> list[dict[str, Any]]:
+        *,
+        return_embeddings: bool = False,
+    ) -> Any:
         return self._request(
             "diarize",
             {
                 "audio_path": str(audio_path),
+                "return_embeddings": return_embeddings,
             },
         )
 
@@ -94,12 +97,15 @@ class ModelWorkerClient:
         self,
         audio_path: Path,
         regions: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
+        *,
+        return_embeddings: bool = False,
+    ) -> Any:
         return self._request(
             "diarize_regions",
             {
                 "audio_path": str(audio_path),
                 "regions": regions,
+                "return_embeddings": return_embeddings,
             },
         )
 
@@ -245,11 +251,13 @@ def _model_worker_main(
                 elif command == "diarize":
                     result = diarization_manager.diarize(
                         Path(payload["audio_path"]),
+                        return_embeddings=payload.get("return_embeddings", False),
                     )
                 elif command == "diarize_regions":
                     result = diarization_manager.diarize_regions(
                         Path(payload["audio_path"]),
                         payload.get("regions", []),
+                        return_embeddings=payload.get("return_embeddings", False),
                     )
                 elif command == "all_status":
                     result = {

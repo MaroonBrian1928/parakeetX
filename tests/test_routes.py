@@ -14,6 +14,7 @@ class FakeTranscriptionService:
         diarize,
         vad_options,
         forced_alignment,
+        speaker_embeddings=False,
     ):
         _ = upload
         _ = language
@@ -22,7 +23,7 @@ class FakeTranscriptionService:
         diarization = (
             [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"}] if diarize else []
         )
-        return {
+        result = {
             "text": "hello world",
             "language": "en",
             "model": "nvidia/parakeet-tdt-0.6b-v2",
@@ -46,6 +47,10 @@ class FakeTranscriptionService:
             ],
             "diarization": diarization,
         }
+        if diarize and speaker_embeddings:
+            result["speaker_embeddings"] = {"SPEAKER_00": [0.1]}
+            result["speaker_embedding_model"] = "test/model"
+        return result
 
 
 def _post_transcription(client, wav_bytes: bytes, **extra_form):
@@ -190,3 +195,65 @@ def test_list_models(client):
     ids = [m["id"] for m in body["data"]]
     assert "whisper-1" in ids
     assert "nvidia/parakeet-tdt-0.6b-v2" in ids
+
+
+def test_route_embedding_flag_is_opt_in(client, wav_bytes):
+    app.dependency_overrides[get_transcription_service] = lambda: FakeTranscriptionService()
+    plain = _post_transcription(client, wav_bytes, diarize="true", response_format="verbose_json")
+    no_diarize = _post_transcription(
+        client, wav_bytes, diarize="false", speaker_embeddings="true", response_format="verbose_json"
+    )
+    enhanced = _post_transcription(
+        client, wav_bytes, diarize="true", speaker_embeddings="true", response_format="verbose_json"
+    )
+    enhanced_json = _post_transcription(
+        client, wav_bytes, diarize="true", speaker_embeddings="true", response_format="json"
+    )
+    enhanced_text = _post_transcription(
+        client, wav_bytes, diarize="true", speaker_embeddings="true", response_format="text"
+    )
+    assert "speaker_embeddings" not in plain.json()
+    assert "speaker_embedding_model" not in plain.json()
+    assert "speaker_embeddings" not in no_diarize.json()
+    assert "speaker_embedding_model" not in no_diarize.json()
+    assert enhanced.json()["speaker_embeddings"] == {"SPEAKER_00": [0.1]}
+    assert enhanced.json()["speaker_embedding_model"] == "test/model"
+    assert enhanced_json.json()["speaker_embeddings"] == {"SPEAKER_00": [0.1]}
+    assert enhanced_json.json()["speaker_embedding_model"] == "test/model"
+    assert enhanced_text.text == "hello world"
+
+
+def test_diarization_route_returns_service_payload(client, wav_bytes):
+    payload = {
+        "duration": 1.0,
+        "diarization": [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"}],
+        "speaker_embeddings": {"SPEAKER_00": [0.1]},
+        "speaker_embedding_model": "test/model",
+    }
+
+    class DiarizeOnlyService:
+        async def diarize_upload(self, *, upload):
+            _ = upload
+            return payload
+
+    app.dependency_overrides[get_transcription_service] = lambda: DiarizeOnlyService()
+    response = client.post(
+        "/v1/audio/diarization",
+        files={"file": ("sample.wav", wav_bytes, "audio/wav")},
+    )
+    assert response.status_code == 200
+    assert response.json() == payload
+
+
+def test_diarization_route_reports_runtime_errors_as_422(client, wav_bytes):
+    class FailingService:
+        async def diarize_upload(self, *, upload):
+            raise RuntimeError("CUDA out of memory.")
+
+    app.dependency_overrides[get_transcription_service] = lambda: FailingService()
+    response = client.post(
+        "/v1/audio/diarization",
+        files={"file": ("sample.wav", wav_bytes, "audio/wav")},
+    )
+    assert response.status_code == 422
+    assert "out of memory" in response.json()["detail"]

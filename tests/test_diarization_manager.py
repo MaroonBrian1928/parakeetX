@@ -318,3 +318,195 @@ def test_speakrs_backend_timeout_raises_runtime_error(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="timed out"):
         manager.diarize(tmp_path / "audio.wav")
+
+def test_pyannote_embeddings_follow_annotation_labels_and_drop_nonfinite(monkeypatch, tmp_path):
+    audio_path = tmp_path / "audio.wav"
+    sf.write(audio_path, np.zeros(16000, dtype=np.float32), 16000)
+
+    class Annotation:
+        def labels(self):
+            return ["SPEAKER_02", "SPEAKER_00"]
+
+        def itertracks(self, yield_label):
+            segment = types.SimpleNamespace(start=0.0, end=1.0)
+            yield segment, None, "SPEAKER_02"
+
+    class Pipeline:
+        def __call__(self, audio, **kwargs):
+            assert kwargs["return_embeddings"] is True
+            return Annotation(), np.array([[0.1, 0.2], [np.nan, 0.3]])
+
+    class Tensor:
+        def unsqueeze(self, dim):
+            return self
+
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(from_numpy=lambda x: Tensor()))
+    manager = DiarizationModelManager(DiarizationSettings(backend="pyannote"), "token")
+    manager._pipeline = Pipeline()
+    segments, embeddings = manager.diarize(audio_path, return_embeddings=True)
+    assert segments[0]["speaker"] == "SPEAKER_02"
+    assert embeddings == {"SPEAKER_02": [0.1, 0.2]}
+
+
+def test_speakrs_embeddings_parse_and_drop_nonfinite(tmp_path):
+    home = _fake_speakrs_home(
+        tmp_path,
+        'test "$4" = --embeddings || exit 6\n'
+        'echo "SPEAKER audio 1 0.0 1.0 <NA> <NA> SPEAKER_01 <NA> <NA>"\n'
+        'echo "EMBEDDING SPEAKER_01 0.1 0.2"\n'
+        'echo "EMBEDDING SPEAKER_02 NaN 0.3"\n',
+    )
+    manager = DiarizationModelManager(
+        DiarizationSettings(backend="speakrs", device="cpu", speakrs_home=str(home)), None
+    )
+    segments, embeddings = manager.diarize(tmp_path / "audio.wav", return_embeddings=True)
+    assert segments[0]["speaker"] == "SPEAKER_01"
+    assert embeddings == {"SPEAKER_01": [0.1, 0.2]}
+
+def test_compacted_vad_keeps_embedding_labels_and_original_times(monkeypatch, tmp_path):
+    audio_path = tmp_path / "audio.wav"
+    sf.write(audio_path, np.zeros(10 * 16000, dtype=np.float32), 16000)
+    manager = DiarizationModelManager(DiarizationSettings(backend="pyannote"), "token")
+
+    def fake_waveform(waveform, sample_rate, *, return_embeddings=False):
+        assert sample_rate == 16000
+        assert waveform.shape[0] == 16000
+        assert return_embeddings is True
+        return ([{"start": 0.25, "end": 0.75, "speaker": "SPEAKER_01"}],
+                {"SPEAKER_01": [0.4, 0.5]})
+
+    monkeypatch.setattr(manager, "_diarize_waveform", fake_waveform)
+    segments, embeddings = manager.diarize_regions(
+        audio_path, [{"start": 3.0, "end": 4.0}], return_embeddings=True
+    )
+    assert segments == [{"start": 3.25, "end": 3.75, "speaker": "SPEAKER_01"}]
+    assert embeddings == {"SPEAKER_01": [0.4, 0.5]}
+
+
+def test_worker_diarization_embeddings_are_forwarded(tmp_path):
+    class FakeWorker:
+        def diarize(self, path, *, return_embeddings=False):
+            assert return_embeddings
+            return ([{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"}],
+                    {"SPEAKER_00": [0.2]})
+
+    manager = DiarizationModelManager(
+        DiarizationSettings(backend="pyannote"), None, worker_client=FakeWorker()
+    )
+    segments, embeddings = manager.diarize(tmp_path / "audio.wav", return_embeddings=True)
+    assert segments[0]["speaker"] in embeddings
+
+
+def test_pyannote4_diarize_output_avoids_return_embeddings_kwarg_and_drops_zero_centroids(
+    monkeypatch, tmp_path
+):
+    audio_path = tmp_path / "audio.wav"
+    sf.write(audio_path, np.zeros(16000, dtype=np.float32), 16000)
+    seen_kwargs = []
+
+    class Annotation:
+        def labels(self):
+            return ["SPEAKER_00", "SPEAKER_01", "SPEAKER_02"]
+
+        def itertracks(self, yield_label):
+            yield types.SimpleNamespace(start=0.0, end=0.5), None, "SPEAKER_00"
+            yield types.SimpleNamespace(start=0.5, end=0.8), None, "SPEAKER_01"
+            yield types.SimpleNamespace(start=0.8, end=1.0), None, "SPEAKER_02"
+
+    class FakeCudaVector:
+        def __init__(self, values):
+            self._values = np.array(values, dtype=np.float32)
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            return self
+
+        def numpy(self):
+            return self._values
+
+    class PipelineV4:
+        def apply(self, file, hook=None, **kwargs):
+            seen_kwargs.append(kwargs)
+            return types.SimpleNamespace(
+                speaker_diarization=Annotation(),
+                speaker_embeddings=[
+                    FakeCudaVector([0.25, -0.5]),
+                    FakeCudaVector([0.0, 0.0]),
+                    FakeCudaVector([float("inf"), 0.1]),
+                ],
+            )
+
+        def __call__(self, file, **kwargs):
+            return self.apply(file, **kwargs)
+
+    class Tensor:
+        def unsqueeze(self, dim):
+            return self
+
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(from_numpy=lambda x: Tensor()))
+    manager = DiarizationModelManager(DiarizationSettings(backend="pyannote"), "token")
+    manager._pipeline = PipelineV4()
+    segments, embeddings = manager.diarize(audio_path, return_embeddings=True)
+    assert seen_kwargs == [{}]
+    assert [s["speaker"] for s in segments] == ["SPEAKER_00", "SPEAKER_01", "SPEAKER_02"]
+    assert embeddings == {"SPEAKER_00": [0.25, -0.5]}
+
+
+def test_speakrs_default_omits_embeddings_flag_and_returns_list(tmp_path):
+    home = _fake_speakrs_home(
+        tmp_path,
+        'test "$#" -eq 3 || exit 7\n'
+        'echo "SPEAKER audio 1 0.0 1.0 <NA> <NA> SPEAKER_00 <NA> <NA>"\n',
+    )
+    manager = DiarizationModelManager(
+        DiarizationSettings(backend="speakrs", device="cpu", speakrs_home=str(home)), None
+    )
+    segments = manager.diarize(tmp_path / "audio.wav")
+    assert segments == [{"start": 0.0, "end": 1.0, "speaker": "SPEAKER_00"}]
+
+
+def test_compacted_vad_filters_orphan_embeddings_and_handles_empty_regions(monkeypatch, tmp_path):
+    audio_path = tmp_path / "audio.wav"
+    sf.write(audio_path, np.zeros(10 * 16000, dtype=np.float32), 16000)
+    manager = DiarizationModelManager(DiarizationSettings(backend="pyannote"), "token")
+
+    assert manager.diarize_regions(audio_path, [], return_embeddings=True) == ([], {})
+
+    def fake_waveform(waveform, sample_rate, *, return_embeddings=False):
+        return (
+            [
+                {"start": 0.25, "end": 0.75, "speaker": "SPEAKER_01"},
+                {"start": 5.0, "end": 6.0, "speaker": "SPEAKER_99"},
+            ],
+            {"SPEAKER_01": [0.4, 0.5], "SPEAKER_99": [0.9, 0.1]},
+        )
+
+    monkeypatch.setattr(manager, "_diarize_waveform", fake_waveform)
+    segments, embeddings = manager.diarize_regions(
+        audio_path, [{"start": 3.0, "end": 4.0}], return_embeddings=True
+    )
+    assert segments == [{"start": 3.25, "end": 3.75, "speaker": "SPEAKER_01"}]
+    assert embeddings == {"SPEAKER_01": [0.4, 0.5]}
+
+
+def test_worker_diarize_regions_embeddings_are_forwarded(tmp_path):
+    class FakeWorker:
+        def diarize_regions(self, path, regions, *, return_embeddings=False):
+            assert return_embeddings is True
+            assert regions == [{"start": 1.0, "end": 2.0}]
+            return (
+                [{"start": 1.0, "end": 2.0, "speaker": "SPEAKER_00"}],
+                {"SPEAKER_00": [0.2]},
+            )
+
+    manager = DiarizationModelManager(
+        DiarizationSettings(backend="pyannote"), None, worker_client=FakeWorker()
+    )
+    segments, embeddings = manager.diarize_regions(
+        tmp_path / "audio.wav",
+        [{"start": 1.0, "end": 2.0}],
+        return_embeddings=True,
+    )
+    assert segments[0]["speaker"] in embeddings

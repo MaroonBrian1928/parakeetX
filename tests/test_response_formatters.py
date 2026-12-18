@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from parakeetx_api_server.services.response_formatters import as_srt, as_verbose_json, as_vtt
+from parakeetx_api_server.services.response_formatters import as_json, as_srt, as_text, as_verbose_json, as_vtt
 
 
 def _payload():
@@ -84,3 +84,28 @@ def test_verbose_json_keeps_words_that_fall_between_segments():
 
     assert [w["word"] for w in segments[0]["words"]] == ["huge", "fucking"]
     assert [w["word"] for w in segments[1]["words"]] == ["Loser"]
+
+def test_speaker_embeddings_only_appear_when_provided():
+    payload = {
+        "text": "hello",
+        "segments": [{"start": 0.0, "end": 1.0, "text": "hello", "speaker": "SPEAKER_00"}],
+        "speaker_embeddings": {"SPEAKER_00": [0.1]},
+        "speaker_embedding_model": "model",
+    }
+    assert as_json(payload) == {
+        "text": "hello",
+        "speaker_embeddings": {"SPEAKER_00": [0.1]},
+        "speaker_embedding_model": "model",
+    }
+    verbose = as_verbose_json(payload)
+    assert verbose["speaker_embeddings"] == {"SPEAKER_00": [0.1]}
+    assert verbose["speaker_embedding_model"] == "model"
+
+    plain_json = as_json({"text": "hello"})
+    plain_verbose = as_verbose_json({"text": "hello"})
+    assert plain_json == {"text": "hello"}
+    assert "speaker_embeddings" not in plain_verbose
+    assert "speaker_embedding_model" not in plain_verbose
+    assert as_text(payload) == "hello"
+    assert "speaker_embeddings" not in as_srt(payload)
+    assert "speaker_embeddings" not in as_vtt(payload)

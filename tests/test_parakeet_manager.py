@@ -24,13 +24,23 @@ def _write_silent_wav(path: Path, *, duration_seconds: float, sample_rate: int =
     sf.write(str(path), samples, sample_rate, format="WAV", subtype="PCM_16")
 
 
-def test_chunk_seconds_for_available_gib_thresholds() -> None:
-    assert _chunk_seconds_for_available_gib(1.4) == 90
-    assert _chunk_seconds_for_available_gib(1.5) == 150
-    assert _chunk_seconds_for_available_gib(3.0) == 300
-    assert _chunk_seconds_for_available_gib(4.5) == 450
-    assert _chunk_seconds_for_available_gib(6.0) == 600
-    assert _chunk_seconds_for_available_gib(24.0) == 600
+def test_chunk_seconds_for_available_gib_fits_measured_memory_need() -> None:
+    assert _chunk_seconds_for_available_gib(1.4) == 177
+    assert _chunk_seconds_for_available_gib(3.0) == 260
+    assert _chunk_seconds_for_available_gib(6.0) == 368
+    # 12 GiB Maxwell card with the model loaded: a 528 s pass ran out of
+    # memory there, so 600 s audio is split into passes of at most 445 s.
+    assert _chunk_seconds_for_available_gib(8.77) == 445
+    assert _chunk_seconds_for_available_gib(24.0) == 736
+    # FP16 activations take about half the memory.
+    assert _chunk_seconds_for_available_gib(6.0, half_precision=True) == 520
+
+
+def test_chunk_seconds_stay_within_free_memory_with_headroom() -> None:
+    for free_gib in (1.0, 2.5, 5.0, 8.77, 11.0):
+        seconds = _chunk_seconds_for_available_gib(free_gib)
+        need_gib = 3.54e-5 * seconds * seconds
+        assert need_gib <= free_gib * 0.8
 
 
 def test_resolve_chunk_seconds_uses_available_cuda_memory(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -51,7 +61,7 @@ def test_resolve_chunk_seconds_uses_available_cuda_memory(monkeypatch: pytest.Mo
         lambda: (5.5, 12.0, "NVIDIA GeForce GTX TITAN X"),
     )
 
-    assert manager._resolve_chunk_seconds(audio_path) == 450
+    assert manager._resolve_chunk_seconds(audio_path) == 352
 
 
 def test_resolve_chunk_seconds_default_cap_keeps_modern_cuda_chunks_conservative(
@@ -66,6 +76,8 @@ def test_resolve_chunk_seconds_default_cap_keeps_modern_cuda_chunks_conservative
         cuda_adaptive_chunking=True,
     )
     manager = ParakeetModelManager(settings)
+    # Compute capability 12.0 runs the model in half precision.
+    manager._half_precision_active = True
     monkeypatch.setattr(
         manager,
         "_cuda_memory_snapshot",
@@ -555,3 +567,118 @@ def test_build_save_restore_connector_can_disable_mmap() -> None:
     connector = _build_save_restore_connector(FakeConnector, torch_load_mmap=False)
 
     assert type(connector) is FakeConnector
+
+
+class _CudaOutOfMemory(RuntimeError):
+    pass
+
+
+_CudaOutOfMemory.__name__ = "OutOfMemoryError"
+
+
+def _oom_test_manager(min_seconds: int = 30) -> ParakeetModelManager:
+    return ParakeetModelManager(
+        ParakeetSettings(device="cuda", cuda_adaptive_chunking=True, cuda_chunk_min_seconds=min_seconds)
+    )
+
+
+def test_transcribe_retries_with_half_size_chunks_after_cuda_oom(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    audio_path = tmp_path / "audio.wav"
+    _write_silent_wav(audio_path, duration_seconds=4.0)
+    manager = _oom_test_manager(min_seconds=1)
+    released: list[bool] = []
+    monkeypatch.setattr(
+        "parakeetx_api_server.model_managers.parakeet_manager.release_memory_to_os",
+        lambda clear_cuda=False: released.append(clear_cuda),
+    )
+    attempts: list[int | None] = []
+
+    def fake_chunked(*, model, audio_path, chunk_seconds):
+        attempts.append(chunk_seconds)
+        return {"text": "ok", "words": [], "segments": [], "language": "en", "model": "m"}
+
+    class FakeModel:
+        def transcribe(self, audio_paths, timestamps=True):
+            attempts.append(None)
+            raise _CudaOutOfMemory("CUDA out of memory. Tried to allocate 1.68 GiB.")
+
+    monkeypatch.setattr(manager, "_transcribe_chunked", fake_chunked)
+    payload = manager._transcribe_with_oom_retry(
+        model=FakeModel(), audio_path=audio_path, chunk_seconds=None, duration_seconds=4.0
+    )
+
+    assert payload["text"] == "ok"
+    assert attempts == [None, 2]
+    assert released == [True]
+
+
+def test_transcribe_oom_retry_stops_at_minimum_chunk(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    audio_path = tmp_path / "audio.wav"
+    _write_silent_wav(audio_path, duration_seconds=1.0)
+    manager = _oom_test_manager(min_seconds=30)
+    monkeypatch.setattr(
+        "parakeetx_api_server.model_managers.parakeet_manager.release_memory_to_os",
+        lambda clear_cuda=False: None,
+    )
+    calls: list[int] = []
+
+    def always_oom(*, model, audio_path, chunk_seconds):
+        calls.append(chunk_seconds)
+        raise _CudaOutOfMemory("CUDA out of memory.")
+
+    monkeypatch.setattr(manager, "_transcribe_chunked", always_oom)
+    with pytest.raises(_CudaOutOfMemory):
+        manager._transcribe_with_oom_retry(
+            model=object(), audio_path=audio_path, chunk_seconds=120, duration_seconds=600.0
+        )
+    assert calls == [120, 60, 30]
+
+
+def test_transcribe_does_not_retry_other_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    audio_path = tmp_path / "audio.wav"
+    _write_silent_wav(audio_path, duration_seconds=1.0)
+    manager = _oom_test_manager()
+    calls: list[int] = []
+
+    def broken(*, model, audio_path, chunk_seconds):
+        calls.append(chunk_seconds)
+        raise RuntimeError("decoder exploded")
+
+    monkeypatch.setattr(manager, "_transcribe_chunked", broken)
+    with pytest.raises(RuntimeError, match="decoder exploded"):
+        manager._transcribe_with_oom_retry(
+            model=object(), audio_path=audio_path, chunk_seconds=120, duration_seconds=600.0
+        )
+    assert calls == [120]
+
+
+def test_transcribe_oom_retry_tries_the_minimum_before_giving_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    audio_path = tmp_path / "audio.wav"
+    _write_silent_wav(audio_path, duration_seconds=1.0)
+    manager = _oom_test_manager(min_seconds=30)
+    monkeypatch.setattr(
+        "parakeetx_api_server.model_managers.parakeet_manager.release_memory_to_os",
+        lambda clear_cuda=False: None,
+    )
+    calls: list[int] = []
+
+    def oom_above_minimum(*, model, audio_path, chunk_seconds):
+        calls.append(chunk_seconds)
+        if chunk_seconds > 30:
+            raise _CudaOutOfMemory("CUDA out of memory.")
+        return {"text": "ok", "words": [], "segments": [], "language": "en", "model": "m"}
+
+    monkeypatch.setattr(manager, "_transcribe_chunked", oom_above_minimum)
+    payload = manager._transcribe_with_oom_retry(
+        model=object(), audio_path=audio_path, chunk_seconds=45, duration_seconds=600.0
+    )
+    assert payload["text"] == "ok"
+    assert calls == [45, 30]
